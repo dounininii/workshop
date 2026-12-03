@@ -2333,7 +2333,10 @@ async function openZipReader(file){
     const lExtraLen = ldv.getUint16(28, true);
     const dataStart = entry.localOffset + 30 + lNameLen + lExtraLen;
     const slice = file.slice(dataStart, dataStart + entry.compSize, mime);
-    if (entry.method === 0) return slice;
+    if (entry.method === 0){
+      const ab = await slice.arrayBuffer();
+      return new Blob([ab], { type: mime });
+    }
     if (entry.method === 8 && typeof DecompressionStream !== 'undefined'){
       const ds = new DecompressionStream('deflate-raw');
       const decompressed = slice.stream().pipeThrough(ds);
@@ -2865,12 +2868,7 @@ $('#search').addEventListener('input',e=>{ query=e.target.value.trim(); currentP
     render();
     if(artists.length) scheduleSnapshot();
 
-    if(envWarnings.length){
-      const bar=document.createElement('div');
-      bar.style.cssText='position:sticky;top:0;z-index:99;padding:8px 12px;font-size:12.5px;background:#5a2a2a;color:#ffd9d9;text-align:center;border-bottom:1px solid #7a3a3a';
-      bar.textContent='⚠️ '+envWarnings.join('；')+'。请定期用「导出备份」保存数据。';
-      document.body.prepend(bar);
-    }
+
   }catch(err){
     console.error(err);
     const snap=loadSnapshot() || loadSnapshotBackup();
