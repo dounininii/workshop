@@ -414,6 +414,7 @@ body.select-mode .back-top{bottom:calc(100px + env(safe-area-inset-bottom))}
   <button id="deleteSelectedBtn" class="danger" disabled>删除</button>
   <button id="mergeBtn" class="primary" disabled>合并</button>
   <button id="makeStringBtn" class="primary" disabled>🔗 画师串</button>
+  <button id="exportSelectedBtn" class="primary" disabled>📤 导出</button>
   <button id="cancelSelectBtn">取消</button>
 </div>
 
@@ -1096,7 +1097,7 @@ function goToPage(p){
 
 /* ===================== 选择栏 ===================== */
 function updateSelectAllBtn(){ const btn=$('#selectAllBtn'); if(!btn) return; const visible=getFilteredList(); const allSelected=visible.length>0&&visible.every(a=>selectedIds.has(a.id)); btn.textContent=allSelected?'取消全选':'全选'; btn.disabled=visible.length===0; }
-function updateSelectBar(){ $('#selectCount').textContent=`已选 ${selectedIds.size} 个`; $('#mergeBtn').disabled=selectedIds.size<2; $('#deleteSelectedBtn').disabled=selectedIds.size===0; $('#makeStringBtn').disabled=selectedIds.size===0; updateSelectAllBtn(); }
+function updateSelectBar(){ $('#selectCount').textContent=`已选 ${selectedIds.size} 个`; $('#mergeBtn').disabled=selectedIds.size<2; $('#deleteSelectedBtn').disabled=selectedIds.size===0; $('#makeStringBtn').disabled=selectedIds.size===0; $('#exportSelectedBtn').disabled=selectedIds.size===0; updateSelectAllBtn(); }
 
 /* ===================== 选择模式 ===================== */
 function enterSelectMode(){ selectMode=true; selectedIds.clear(); document.body.classList.add('select-mode'); $('#selectBar').classList.add('open'); $('#selectBtn').innerHTML='✕<span class="btn-label"> 退出</span>'; document.querySelectorAll('.card').forEach(c=>{ c.classList.remove('selected'); const box=c.querySelector('.check-box'); if(box) box.textContent=''; }); updateSelectBar(); }
@@ -2415,13 +2416,17 @@ async function deliverBackupBlob(blob, fileName, mime, allowShare){
   return 'downloaded';
 }
 
-async function exportSingleZip(fileName, onProgress){
+async function exportSingleZip(fileName, onProgress, targetList, opts={}){
+  const list = Array.isArray(targetList) ? targetList : artists;
+  const isShare = !!opts.isShare;
   const writer = new ZipStoreWriter();
-  const total = artists.length;
+  const total = list.length;
   const manifestArtists = [];
+  const usedTags = new Set();
 
   for (let i = 0; i < total; i++){
-    const a = artists[i];
+    const a = list[i];
+    (a.tags || []).forEach(t => { if (t) usedTags.add(t); });
     const images = [];
     let imgIdx = 0;
     for (const img of (a.images || [])){
@@ -2448,9 +2453,9 @@ async function exportSingleZip(fileName, onProgress){
     version: 7,
     format: 'zip-v1',
     exportedAt: Date.now(),
-    presetTags: presetTags || [],
-    stringTemplates: stringTemplates || [],
-    stringHistory: stringHistory || [],
+    presetTags: isShare ? [...usedTags] : (presetTags || []),
+    stringTemplates: isShare ? [] : (stringTemplates || []),
+    stringHistory: isShare ? [] : (stringHistory || []),
     artists: manifestArtists
   });
   await writer.addText('data.json', dataJson);
@@ -2468,7 +2473,12 @@ async function exportArtistSlice(sliceArtists, fileName, opts={}){
   const chunks=[];
   const total=sliceArtists.length;
   chunks.push('{"version":7,"exportedAt":'+Date.now()+',');
-  if(includeMeta){
+  if(opts.shareOnlyUsedTags){
+    const usedTags=new Set();
+    sliceArtists.forEach(a=>(a.tags||[]).forEach(t=>{ if(t) usedTags.add(t); }));
+    chunks.push('"presetTags":'+JSON.stringify([...usedTags])+',');
+    chunks.push('"stringTemplates":[],"stringHistory":[],');
+  }else if(includeMeta){
     chunks.push('"presetTags":'+JSON.stringify(presetTags||[])+',');
     chunks.push('"stringTemplates":'+JSON.stringify(stringTemplates||[])+',');
     chunks.push('"stringHistory":'+JSON.stringify(stringHistory||[])+',');
@@ -2523,63 +2533,128 @@ function renderExportBatchList(){
   box.innerHTML=rows.join('');
 }
 
-function openExportDialog(){
+let exportShareMode = false;
+let exportSelectedSnapshot = [];
+
+function getExportTargetList(){
+  return exportShareMode ? exportSelectedSnapshot : artists;
+}
+
+function openExportDialog(shareSelected = false){
   if(!artists.length){ alert('还没有数据可以导出'); return; }
-  const total=artists.length;
-  const localImgs=countLocalImages(artists);
+  if(shareSelected){
+    const picked = artists.filter(a => selectedIds.has(a.id));
+    if(!picked.length){ alert('请先勾选至少一位画师'); return; }
+    exportShareMode = true;
+    exportSelectedSnapshot = picked;
+  } else {
+    exportShareMode = false;
+    exportSelectedSnapshot = [];
+  }
 
-  $('#exportBox').innerHTML=`
-    <div class="modal-head">
-      <h2>⬇️ 导出备份</h2>
-      <button class="icon" data-act="closeExport" title="关闭">✕</button>
-    </div>
-    <div class="hint" style="margin-bottom:10px">
-      当前共有 <strong>${total}</strong> 位画师、<strong>${localImgs}</strong> 张本地图片。
-    </div>
+  const target = getExportTargetList();
+  const total = target.length;
+  const localImgs = countLocalImages(target);
 
-    <label class="lbl">1. ZIP 单文件备份（推荐 · 省内存）</label>
-    <div class="mode-group">
-      <button type="button" class="mode-btn active" data-act="exportZip">
-        <span class="mode-title">📦 导出为 1 个 .zip 备份包</span>
-        <span class="mode-desc">图片以原始文件直接打包，不转 Base64，体积更小、内存占用低，导出后直接用「导入」即可恢复</span>
-      </button>
-    </div>
-    <div class="hint" id="exportProgressText" style="margin-top:8px;min-height:18px"></div>
-
-    <label class="lbl">2. 轻量与兼容导出（JSON）</label>
-    <div class="mode-group">
-      <button type="button" class="mode-btn" data-act="exportLight">
-        <span class="mode-title">🪶 轻量导出（.json，仅文字与外链）</span>
-        <span class="mode-desc">导出全部名字、历史名、收藏、标签、备注、模板与历史，跳过本地图片（零内存压力）</span>
-      </button>
-    </div>
-
-    <details style="margin-top:12px">
-      <summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 0">展开旧版 JSON 分批 / 单文件导出</summary>
-      <div class="row" style="gap:8px;margin:8px 0">
-        <span class="hint">每批：</span>
-        <select class="field" id="exportBatchSizeSelect" style="width:auto;min-width:95px">
-          <option value="10" ${exportBatchSize===10?'selected':''}>10 位</option>
-          <option value="20" ${exportBatchSize===20?'selected':''}>20 位</option>
-          <option value="30" ${exportBatchSize===30?'selected':''}>30 位</option>
-          <option value="50" ${exportBatchSize===50?'selected':''}>50 位</option>
-        </select>
-        <button type="button" data-act="exportBatchAll" style="margin-left:auto">依次导出全部批次</button>
+  if(exportShareMode){
+    const previewNames = target.slice(0, 8).map(a => esc(a.name || '未命名')).join('、');
+    const moreText = total > 8 ? ` 等 ${total} 位` : '';
+    $('#exportBox').innerHTML=`
+      <div class="modal-head">
+        <h2>📤 导出分享（已选 ${total} 位）</h2>
+        <button class="icon" data-act="closeExport" title="关闭">✕</button>
       </div>
-      <div class="tag-list" id="exportBatchList" style="max-height:150px"></div>
-      <button type="button" class="mode-btn" data-act="exportFull" style="margin-top:8px">
-        <span class="mode-title">📄 旧版单文件 .json 导出</span>
-        <span class="mode-desc">全部转为 Base64 拼成 1 个 .json，图片很多时容易内存不足</span>
-      </button>
-    </details>
+      <div class="hint" style="margin-bottom:10px;line-height:1.6">
+        已选画师：<strong>${previewNames}${moreText}</strong>（共 <strong>${localImgs}</strong> 张本地图片）。<br>
+        分享文件仅包含这些画师及其自身标签，<strong>不包含你的画师串历史与个人模板</strong>。
+      </div>
 
-    <div class="modal-foot">
-      <span class="hint">「导入」同时支持 .zip 和 .json 备份文件</span>
-      <span style="flex:1"></span>
-      <button type="button" data-act="closeExport">关闭</button>
-    </div>
-  `;
-  renderExportBatchList();
+      <label class="lbl">1. ZIP 分享包（推荐 · 省内存）</label>
+      <div class="mode-group">
+        <button type="button" class="mode-btn active" data-act="exportShareZip">
+          <span class="mode-title">📦 导出为 1 个 .zip 分享包</span>
+          <span class="mode-desc">含原始图片，不转 Base64，手机端可直接通过系统菜单分享给好友</span>
+        </button>
+      </div>
+      <div class="hint" id="exportProgressText" style="margin-top:8px;min-height:18px"></div>
+
+      <label class="lbl">2. JSON 分享（兼容旧版或轻量发送）</label>
+      <div class="mode-group">
+        <button type="button" class="mode-btn" data-act="exportShareLight">
+          <span class="mode-title">🪶 轻量分享（.json，仅文字与外链）</span>
+          <span class="mode-desc">跳过本地图片，文件极小，适合直接发到聊天软件</span>
+        </button>
+        <button type="button" class="mode-btn" data-act="exportShareJson">
+          <span class="mode-title">📄 单文件 .json 分享（含图片）</span>
+          <span class="mode-desc">兼容旧版离线 2.8.1.html 导入；图片较多时建议改用上方 ZIP</span>
+        </button>
+      </div>
+
+      <div class="modal-foot">
+        <span class="hint">对方使用「导入」即可合并进自己的收藏夹</span>
+        <span style="flex:1"></span>
+        <button type="button" data-act="closeExport">关闭</button>
+      </div>
+    `;
+  } else {
+    $('#exportBox').innerHTML=`
+      <div class="modal-head">
+        <h2>⬇️ 导出备份</h2>
+        <button class="icon" data-act="closeExport" title="关闭">✕</button>
+      </div>
+      <div class="hint" style="margin-bottom:10px">
+        当前共有 <strong>${total}</strong> 位画师、<strong>${localImgs}</strong> 张本地图片。
+      </div>
+
+      <label class="lbl">1. ZIP 单文件备份（推荐 · 省内存）</label>
+      <div class="mode-group">
+        <button type="button" class="mode-btn active" data-act="exportZip">
+          <span class="mode-title">📦 导出为 1 个 .zip 备份包</span>
+          <span class="mode-desc">图片以原始文件直接打包，不转 Base64，体积更小、内存占用低，导出后直接用「导入」即可恢复</span>
+        </button>
+        <button type="button" class="mode-btn" data-act="pickArtistsToExport">
+          <span class="mode-title">📤 选择部分画师导出分享</span>
+          <span class="mode-desc">进入多选模式勾选要分享的画师，仅导出所选内容（不含个人历史记录）</span>
+        </button>
+      </div>
+      <div class="hint" id="exportProgressText" style="margin-top:8px;min-height:18px"></div>
+
+      <label class="lbl">2. 轻量与兼容导出（JSON）</label>
+      <div class="mode-group">
+        <button type="button" class="mode-btn" data-act="exportLight">
+          <span class="mode-title">🪶 轻量导出（.json，仅文字与外链）</span>
+          <span class="mode-desc">导出全部名字、历史名、收藏、标签、备注、模板与历史，跳过本地图片（零内存压力）</span>
+        </button>
+      </div>
+
+      <details style="margin-top:12px">
+        <summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 0">展开旧版 JSON 分批 / 单文件导出</summary>
+        <div class="row" style="gap:8px;margin:8px 0">
+          <span class="hint">每批：</span>
+          <select class="field" id="exportBatchSizeSelect" style="width:auto;min-width:95px">
+            <option value="10" ${exportBatchSize===10?'selected':''}>10 位</option>
+            <option value="20" ${exportBatchSize===20?'selected':''}>20 位</option>
+            <option value="30" ${exportBatchSize===30?'selected':''}>30 位</option>
+            <option value="50" ${exportBatchSize===50?'selected':''}>50 位</option>
+          </select>
+          <button type="button" data-act="exportBatchAll" style="margin-left:auto">依次导出全部批次</button>
+        </div>
+        <div class="tag-list" id="exportBatchList" style="max-height:150px"></div>
+        <button type="button" class="mode-btn" data-act="exportFull" style="margin-top:8px">
+          <span class="mode-title">📄 旧版单文件 .json 导出</span>
+          <span class="mode-desc">全部转为 Base64 拼成 1 个 .json，图片很多时容易内存不足</span>
+        </button>
+      </details>
+
+      <div class="modal-foot">
+        <span class="hint">「导入」同时支持 .zip 和 .json 备份文件</span>
+        <span style="flex:1"></span>
+        <button type="button" data-act="closeExport">关闭</button>
+      </div>
+    `;
+    renderExportBatchList();
+  }
+
   $('#exportModal').classList.add('open');
   document.body.style.overflow='hidden';
 }
@@ -2621,6 +2696,71 @@ $('#exportBox').addEventListener('click', async e=>{
   if(exportRunning) return;
 
   const dateStr=new Date().toISOString().slice(0,10);
+
+  if(act==='pickArtistsToExport'){
+    closeExportDialog();
+    if(!selectMode) enterSelectMode();
+    showToast('请勾选要分享的画师，再点底部「📤 导出」');
+    return;
+  }
+
+  if(act==='exportShareZip'){
+    const target=exportSelectedSnapshot;
+    const fileName=`画师分享-${dateStr}-${target.length}位.zip`;
+    setExportBusy(true, '正在打包分享 ZIP…');
+    try{
+      const res=await exportSingleZip(fileName, (cur,tot)=>setExportBusy(true, `正在打包分享 ZIP：${cur}/${tot}`), target, { isShare: true });
+      if(res!=='aborted') showToast(`已导出分享包（${target.length} 位）`);
+    }catch(err){
+      console.error('分享 ZIP 导出失败',err);
+      alert('导出失败：'+(err&&err.message?err.message:'未知错误'));
+    }finally{
+      setExportBusy(false, '');
+    }
+    return;
+  }
+
+  if(act==='exportShareLight'){
+    const target=exportSelectedSnapshot;
+    const fileName=`画师分享-${dateStr}-${target.length}位-轻量.json`;
+    setExportBusy(true, '正在导出轻量分享文件…');
+    try{
+      const res=await exportArtistSlice(target, fileName, {
+        includeLocalImages:false, includeMeta:false, shareOnlyUsedTags:true, allowShare:true,
+        onProgress:(cur,tot)=>setExportBusy(true, `正在导出：${cur}/${tot}`)
+      });
+      if(res!=='aborted') showToast(`轻量分享导出完成（${target.length} 位）`);
+    }catch(err){
+      console.error('轻量分享导出失败',err);
+      alert('导出失败：'+(err&&err.message?err.message:'未知错误'));
+    }finally{
+      setExportBusy(false, '');
+    }
+    return;
+  }
+
+  if(act==='exportShareJson'){
+    const target=exportSelectedSnapshot;
+    const localImgs=countLocalImages(target);
+    if(localImgs>40 && !confirm(`所选画师包含 ${localImgs} 张本地图片，JSON 格式在手机端容易内存不足。\n建议改用上方 ZIP 分享包。仍要继续吗？`)){
+      return;
+    }
+    const fileName=`画师分享-${dateStr}-${target.length}位.json`;
+    setExportBusy(true, '正在打包 JSON 分享文件…');
+    try{
+      const res=await exportArtistSlice(target, fileName, {
+        includeLocalImages:true, includeMeta:false, shareOnlyUsedTags:true, allowShare:true,
+        onProgress:(cur,tot)=>setExportBusy(true, `正在打包：${cur}/${tot}`)
+      });
+      if(res!=='aborted') showToast(`JSON 分享导出完成（${target.length} 位）`);
+    }catch(err){
+      console.error('JSON 分享导出失败',err);
+      alert('导出失败：'+(err&&err.message?err.message:'未知错误')+'\n\n建议改用上方的「ZIP 分享包」。');
+    }finally{
+      setExportBusy(false, '');
+    }
+    return;
+  }
 
   if(act==='exportZip'){
     const fileName=`画师收藏备份-${dateStr}.zip`;
@@ -2823,7 +2963,8 @@ async function importData(file){
 
 /* ===================== 顶栏事件 ===================== */
 $('#addBtn').onclick=()=>openEditor(null);
-$('#exportBtn').onclick=exportData;
+$('#exportBtn').onclick=()=>openExportDialog(false);
+$('#exportSelectedBtn').onclick=()=>openExportDialog(true);
 $('#importBtn').onclick=()=>$('#importFile').click();
 $('#importFile').onchange=async e=>{ const f=e.target.files[0]; e.target.value=''; if(f) await importData(f); };
 $('#search').addEventListener('input',e=>{ query=e.target.value.trim(); currentPage=1; render(); });
